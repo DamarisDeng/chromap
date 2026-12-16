@@ -257,10 +257,8 @@ int Index::GenerateCandidatePositions(
 
   RepetitiveSeedStats repetitive_seed_stats;
   for (uint32_t mi = 0; mi < num_minimizers; ++mi) {
-    khiter_t khash_iterator =
-        kh_get(k64, lookup_table_,
-               GenerateHashInLookupTable(minimizers[mi].GetHash()));
-    if (khash_iterator == kh_end(lookup_table_)) {
+    const Occurrences occurrences = LookupOccurrences(minimizers[mi].GetHash());
+    if (occurrences.count == 0) {
       // std::cerr << "The minimizer is not in reference!\n";
       continue;
     }
@@ -272,13 +270,12 @@ int Index::GenerateCandidatePositions(
         generating_config.UseHeapMerge() ? negative_candidate_position_lists[mi]
                                          : mapping_metadata.negative_hits_;
 
-    const uint64_t lookup_key = kh_key(lookup_table_, khash_iterator);
-    const uint64_t lookup_value = kh_value(lookup_table_, khash_iterator);
     const uint64_t read_hit = minimizers[mi].GetHit();
-    if (IsSingletonLookupKey(lookup_key)) {
+    if (occurrences.count == 1) {
+      const uint64_t reference_hit = occurrences.singleton;
       const uint64_t candidate_position = GenerateCandidatePositionFromHits(
-          /*reference_hit=*/lookup_value, read_hit);
-      if (AreTwoHitsOnTheSameStrand(/*reference_hit=*/lookup_value, read_hit)) {
+          reference_hit, read_hit);
+      if (AreTwoHitsOnTheSameStrand(reference_hit, read_hit)) {
         positive_candidate_positions.push_back(candidate_position);
       } else {
         negative_candidate_positions.push_back(candidate_position);
@@ -286,13 +283,11 @@ int Index::GenerateCandidatePositions(
       continue;
     }
 
-    const uint32_t num_occurrences =
-        GenerateNumOccurrenceInOccurrenceTable(lookup_value);
+    const uint32_t num_occurrences = occurrences.count;
     if (!generating_config.IsFrequentSeed(num_occurrences)) {
       const uint32_t read_position = HitToSequencePosition(read_hit);
-      const uint32_t occ_offset = GenerateOffsetInOccurrenceTable(lookup_value);
       for (uint32_t oi = 0; oi < num_occurrences; ++oi) {
-        const uint64_t reference_hit = occurrence_table_[occ_offset + oi];
+        const uint64_t reference_hit = occurrences.hits[oi];
         const uint64_t candidate_position =
             GenerateCandidatePositionFromHits(reference_hit, read_hit);
         if (AreTwoHitsOnTheSameStrand(reference_hit, read_hit)) {
@@ -413,23 +408,20 @@ int Index::GenerateCandidatePositionsFromRepetitiveReadWithMateInfoOnOneStrand(
 
   RepetitiveSeedStats repetitive_seed_stats;
   for (uint32_t mi = 0; mi < minimizers.size(); ++mi) {
-    khiter_t khash_iterator =
-        kh_get(k64, lookup_table_,
-               GenerateHashInLookupTable(minimizers[mi].GetHash()));
-    if (khash_iterator == kh_end(lookup_table_)) {
+    const Occurrences occurrences = LookupOccurrences(minimizers[mi].GetHash());
+    if (occurrences.count == 0) {
       // std::cerr << "The minimizer is not in reference!\n";
       continue;
     }
 
-    const uint64_t lookup_key = kh_key(lookup_table_, khash_iterator);
-    const uint64_t lookup_value = kh_value(lookup_table_, khash_iterator);
     const uint64_t read_hit = minimizers[mi].GetHit();
     const uint32_t read_position = HitToSequencePosition(read_hit);
-    if (IsSingletonLookupKey(lookup_key)) {
+    if (occurrences.count == 1) {
+      const uint64_t reference_hit = occurrences.singleton;
       const uint64_t candidate_position =
-          GenerateCandidatePositionFromHits(lookup_value, read_hit);
+          GenerateCandidatePositionFromHits(reference_hit, read_hit);
       const bool on_same_strand =
-          AreTwoHitsOnTheSameStrand(lookup_value, read_hit);
+          AreTwoHitsOnTheSameStrand(reference_hit, read_hit);
       if ((on_same_strand && strand == kPositive) ||
           (!on_same_strand && strand == kNegative)) {
         candidate_positions.push_back(candidate_position);
@@ -437,9 +429,7 @@ int Index::GenerateCandidatePositionsFromRepetitiveReadWithMateInfoOnOneStrand(
       continue;
     }
 
-    const uint32_t offset = GenerateOffsetInOccurrenceTable(lookup_value);
-    const uint32_t num_occurrences =
-        GenerateNumOccurrenceInOccurrenceTable(lookup_value);
+    const uint32_t num_occurrences = occurrences.count;
     int32_t prev_l = 0;
     for (uint32_t bi = 0; bi < boundary_size; ++bi) {
       // Use binary search to locate the coordinate near mate position.
@@ -449,7 +439,7 @@ int Index::GenerateCandidatePositionsFromRepetitiveReadWithMateInfoOnOneStrand(
         m = (l + r) / 2;
         uint64_t candidate_position =
             GenerateCandidatePositionFromOccurrenceTableEntry(
-                occurrence_table_[offset + m]);
+                occurrences.hits[m]);
         if (candidate_position < boundary) {
           l = m + 1;
         } else if (candidate_position > boundary) {
@@ -462,7 +452,7 @@ int Index::GenerateCandidatePositionsFromRepetitiveReadWithMateInfoOnOneStrand(
       prev_l = m;
 
       for (uint32_t oi = m; oi < num_occurrences; ++oi) {
-        const uint64_t reference_hit = occurrence_table_[offset + oi];
+        const uint64_t reference_hit = occurrences.hits[oi];
         if ((GenerateCandidatePositionFromOccurrenceTableEntry(reference_hit)) >
             boundaries[bi].second) {
           break;

@@ -83,6 +83,26 @@ class Index {
   uint32_t GetLookupTableSize() const { return kh_size(lookup_table_); }
 
  private:
+  // No hit, one inline hit, or a sorted range borrowed from the loaded index.
+  struct Occurrences {
+    uint32_t count;
+    uint64_t singleton;
+    const uint64_t *hits;
+  };
+
+  inline Occurrences LookupOccurrences(uint64_t minimizer_hash) const {
+    const khiter_t it =
+        kh_get(k64, lookup_table_, GenerateHashInLookupTable(minimizer_hash));
+    if (it == kh_end(lookup_table_)) return {0, 0, nullptr};
+
+    const uint64_t value = kh_value(lookup_table_, it);
+    if (IsSingletonLookupKey(kh_key(lookup_table_, it))) {
+      return {1, value, nullptr};
+    }
+    return {GenerateNumOccurrenceInOccurrenceTable(value), 0,
+            occurrence_table_.data() + GenerateOffsetInOccurrenceTable(value)};
+  }
+
   uint64_t GenerateCandidatePositionFromHits(uint64_t reference_hit,
                                              uint64_t read_hit) const;
 
