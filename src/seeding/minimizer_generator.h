@@ -23,6 +23,9 @@ class MinimizerGenerator {
 
   ~MinimizerGenerator() = default;
 
+  // Append in sequence order, retaining ties and existing entries. The hit
+  // stores the batch slot, inclusive k-mer end and canonical strand. Both
+  // reference and read generation must use the same order and key function.
   void GenerateMinimizers(const SequenceBatch &sequence_batch,
                           uint32_t sequence_index,
                           std::vector<Minimizer> &minimizers) const;

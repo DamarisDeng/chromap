@@ -1,12 +1,54 @@
 #include "minimizer_generator.h"
 
+#include <algorithm>
+
 #include "utils.h"
 
 namespace chromap {
+namespace {
 
-void MinimizerGenerator::GenerateMinimizers(
-    const SequenceBatch &sequence_batch, uint32_t sequence_index,
-    std::vector<Minimizer> &minimizers) const {
+// Orientation, window rank and index identity are separate decisions.
+// Keep the already computed first hash so the original loop needs no rehash.
+struct OriginalOrder {
+  struct Choice {
+    uint64_t strand;
+    uint64_t hash;
+  };
+
+  // The original rank is also the lookup key. Other orders can keep a
+  // separate key in their own entry without widening this ring.
+  struct Entry {
+    uint64_t rank;
+    uint64_t hit;
+  };
+
+  static Entry Invalid() { return {UINT64_MAX, UINT64_MAX}; }
+
+  static Choice Orient(const uint64_t seeds_in_two_strands[2], uint64_t mask) {
+    const uint64_t hash_keys_for_two_seeds[2] = {
+        Hash64(seeds_in_two_strands[0], mask),
+        Hash64(seeds_in_two_strands[1], mask)};
+    const uint64_t strand =
+        hash_keys_for_two_seeds[0] < hash_keys_for_two_seeds[1] ? 0 : 1;
+    return {strand, hash_keys_for_two_seeds[strand]};
+  }
+
+  // A rank-only experiment can use the raw words here and reuse Orient.
+  static Entry MakeEntry(Choice choice, const uint64_t /*seeds*/[2],
+                         uint64_t hit, uint64_t mask) {
+    return {Hash64(choice.hash, mask), hit};
+  }
+
+  static void Emit(const Entry &entry, uint64_t /*mask*/,
+                   std::vector<Minimizer> &minimizers) {
+    minimizers.emplace_back(entry.rank, entry.hit);
+  }
+};
+
+template <typename Order>
+void GenerateWithOrder(const SequenceBatch &sequence_batch,
+                       uint32_t sequence_index, int kmer_size_, int window_size_,
+                       std::vector<Minimizer> &minimizers) {
   const uint32_t sequence_length =
       sequence_batch.GetSequenceLengthAt(sequence_index);
   const char *sequence = sequence_batch.GetSequenceAt(sequence_index);
@@ -15,11 +57,11 @@ void MinimizerGenerator::GenerateMinimizers(
   const uint64_t mask = (((uint64_t)1) << (2 * kmer_size_)) - 1;
 
   uint64_t seeds_in_two_strands[2] = {0, 0};
-  std::pair<uint64_t, uint64_t> buffer[256];
-  std::pair<uint64_t, uint64_t> min_seed = {UINT64_MAX, UINT64_MAX};
+  using Entry = typename Order::Entry;
+  Entry buffer[256];
+  Entry min_seed = Order::Invalid();
 
-  // 2 uint64_t cost 16 bytes.
-  memset(buffer, 0xff, window_size_ * 16);
+  std::fill_n(buffer, window_size_, Order::Invalid());
 
   int unambiguous_length = 0;
   int position_in_buffer = 0;
@@ -27,7 +69,7 @@ void MinimizerGenerator::GenerateMinimizers(
 
   for (uint32_t position = 0; position < sequence_length; ++position) {
     const uint8_t current_base = CharToUint8(sequence[position]);
-    std::pair<uint64_t, uint64_t> current_seed = {UINT64_MAX, UINT64_MAX};
+    Entry current_seed = Order::Invalid();
 
     if (current_base < 4) {
       // Not an ambiguous base.
@@ -44,61 +86,57 @@ void MinimizerGenerator::GenerateMinimizers(
         continue;
       }
 
-      uint64_t hash_keys_for_two_seeds[2] = {
-          Hash64(seeds_in_two_strands[0], mask),
-          Hash64(seeds_in_two_strands[1], mask)};
-
-      uint64_t strand =
-          hash_keys_for_two_seeds[0] < hash_keys_for_two_seeds[1] ? 0 : 1;
+      const auto choice = Order::Orient(seeds_in_two_strands, mask);
 
       ++unambiguous_length;
 
       if (unambiguous_length >= kmer_size_) {
-        current_seed.first = Hash64(hash_keys_for_two_seeds[strand], mask);
-        current_seed.second =
+        const uint64_t hit =
             ((((uint64_t)sequence_index) << 32 | (uint32_t)position) << 1) |
-            strand;
+            choice.strand;
+        current_seed =
+            Order::MakeEntry(choice, seeds_in_two_strands, hit, mask);
       }
     } else {
       unambiguous_length = 0;
     }
 
     // Need to do this here as appropriate position_in_buffer and
-    // buf[position_in_buffer] are needed below.
+    // buffer[position_in_buffer] are needed below.
     buffer[position_in_buffer] = current_seed;
     if (unambiguous_length == window_size_ + kmer_size_ - 1 &&
-        min_seed.first != UINT64_MAX && min_seed.first < current_seed.first) {
+        min_seed.rank != UINT64_MAX && min_seed.rank < current_seed.rank) {
       // Special case for the first window - because identical k-mers are not
       // stored yet.
       for (int j = position_in_buffer + 1; j < window_size_; ++j)
-        if (min_seed.first == buffer[j].first &&
-            buffer[j].second != min_seed.second)
-          minimizers.emplace_back(buffer[j]);
+        if (min_seed.rank == buffer[j].rank &&
+            buffer[j].hit != min_seed.hit)
+          Order::Emit(buffer[j], mask, minimizers);
       for (int j = 0; j < position_in_buffer; ++j)
-        if (min_seed.first == buffer[j].first &&
-            buffer[j].second != min_seed.second)
-          minimizers.emplace_back(buffer[j]);
+        if (min_seed.rank == buffer[j].rank &&
+            buffer[j].hit != min_seed.hit)
+          Order::Emit(buffer[j], mask, minimizers);
     }
 
-    if (current_seed.first <= min_seed.first) {
+    if (current_seed.rank <= min_seed.rank) {
       // A new minimum; then write the old min.
       if (unambiguous_length >= window_size_ + kmer_size_ &&
-          min_seed.first != UINT64_MAX) {
-        minimizers.emplace_back(min_seed);
+          min_seed.rank != UINT64_MAX) {
+        Order::Emit(min_seed, mask, minimizers);
       }
       min_seed = current_seed;
       min_position = position_in_buffer;
     } else if (position_in_buffer == min_position) {
       // Old min has moved outside the window.
       if (unambiguous_length >= window_size_ + kmer_size_ - 1 &&
-          min_seed.first != UINT64_MAX) {
-        minimizers.emplace_back(min_seed);
+          min_seed.rank != UINT64_MAX) {
+        Order::Emit(min_seed, mask, minimizers);
       }
 
-      min_seed.first = UINT64_MAX;
+      min_seed.rank = UINT64_MAX;
       for (int j = position_in_buffer + 1; j < window_size_; ++j) {
         // The two loops are necessary when there are identical k-mers.
-        if (min_seed.first >= buffer[j].first) {
+        if (min_seed.rank >= buffer[j].rank) {
           // >= is important s.t. min is always the closest k-mer.
           min_seed = buffer[j];
           min_position = j;
@@ -106,24 +144,24 @@ void MinimizerGenerator::GenerateMinimizers(
       }
 
       for (int j = 0; j <= position_in_buffer; ++j) {
-        if (min_seed.first >= buffer[j].first) {
+        if (min_seed.rank >= buffer[j].rank) {
           min_seed = buffer[j];
           min_position = j;
         }
       }
 
       if (unambiguous_length >= window_size_ + kmer_size_ - 1 &&
-          min_seed.first != UINT64_MAX) {
+          min_seed.rank != UINT64_MAX) {
         // Write identical k-mers.
         // These two loops make sure the output is sorted.
         for (int j = position_in_buffer + 1; j < window_size_; ++j)
-          if (min_seed.first == buffer[j].first &&
-              min_seed.second != buffer[j].second)
-            minimizers.emplace_back(buffer[j]);
+          if (min_seed.rank == buffer[j].rank &&
+              min_seed.hit != buffer[j].hit)
+            Order::Emit(buffer[j], mask, minimizers);
         for (int j = 0; j <= position_in_buffer; ++j)
-          if (min_seed.first == buffer[j].first &&
-              min_seed.second != buffer[j].second)
-            minimizers.emplace_back(buffer[j]);
+          if (min_seed.rank == buffer[j].rank &&
+              min_seed.hit != buffer[j].hit)
+            Order::Emit(buffer[j], mask, minimizers);
       }
     }
 
@@ -133,9 +171,18 @@ void MinimizerGenerator::GenerateMinimizers(
     }
   }
 
-  if (min_seed.first != UINT64_MAX) {
-    minimizers.emplace_back(min_seed);
+  if (min_seed.rank != UINT64_MAX) {
+    Order::Emit(min_seed, mask, minimizers);
   }
+}
+
+}  // namespace
+
+void MinimizerGenerator::GenerateMinimizers(
+    const SequenceBatch &sequence_batch, uint32_t sequence_index,
+    std::vector<Minimizer> &minimizers) const {
+  GenerateWithOrder<OriginalOrder>(sequence_batch, sequence_index, kmer_size_,
+                                   window_size_, minimizers);
 }
 
 }  // namespace chromap
