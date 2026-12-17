@@ -8,10 +8,27 @@
 #include "minimizer_generator.h"
 
 namespace chromap {
+namespace {
+
+// k is 1..28. Use the upper bytes of the existing native int for the
+// ordering tag. Tag zero preserves the original on-disk representation.
+constexpr int kKmerSizeMask = 0xff;
+
+void CheckMinimizerParameters(int k, int w) {
+  if (k < 1 || k > 28 || w < 1 || w > 255)
+    ExitWithMessage("Invalid minimizer parameters. Expected k in [1,28] "
+                    "and window size in [1,255].");
+  // Keep legacy diagnostics intact for original indexes.
+  if (MinimizerGenerator::IndexTag() != 0)
+    std::cerr << "Minimizer scheme: " << MinimizerGenerator::SchemeName() << "\n";
+}
+
+}  // namespace
 
 void Index::Construct(uint32_t num_sequences, const SequenceBatch &reference) {
   const double real_start_time = GetRealTime();
 
+  CheckMinimizerParameters(kmer_size_, window_size_);
   std::vector<Minimizer> minimizers;
   minimizers.reserve(reference.GetNumBases() / window_size_ * 2);
   std::cerr << "Collecting minimizers.\n";
@@ -96,7 +113,8 @@ void Index::Save() const {
   uint64_t num_bytes = 0;
   int err = 0;
 
-  err = fwrite(&kmer_size_, sizeof(int), 1, index_file);
+  const int tagged_k = MinimizerGenerator::IndexTag() | kmer_size_;
+  err = fwrite(&tagged_k, sizeof(int), 1, index_file);
   num_bytes += sizeof(int);
   assert(err != 0);
 
@@ -132,15 +150,20 @@ void Index::Save() const {
 void Index::Load() {
   const double real_start_time = GetRealTime();
   FILE *index_file = fopen(index_file_path_.c_str(), "rb");
-  assert(index_file != nullptr);
+  if (!index_file) ExitWithMessage("Cannot open index: " + index_file_path_);
+
+  int tagged_k = 0;
+  if (fread(&tagged_k, sizeof(int), 1, index_file) != 1 ||
+      fread(&window_size_, sizeof(int), 1, index_file) != 1)
+    ExitWithMessage("Truncated index header: " + index_file_path_);
+  if ((tagged_k & ~kKmerSizeMask) != MinimizerGenerator::IndexTag())
+    ExitWithMessage(std::string("Minimizer mismatch: rebuild ") +
+                    index_file_path_ + " with the " +
+                    MinimizerGenerator::SchemeName() + " executable.");
+  kmer_size_ = tagged_k & kKmerSizeMask;
+  CheckMinimizerParameters(kmer_size_, window_size_);
 
   int err = 0;
-  err = fread(&kmer_size_, sizeof(int), 1, index_file);
-  assert(err != 0);
-
-  err = fread(&window_size_, sizeof(int), 1, index_file);
-  assert(err != 0);
-
   uint32_t lookup_table_size = 0;
   err = fread(&lookup_table_size, sizeof(uint32_t), 1, index_file);
   assert(err != 0);

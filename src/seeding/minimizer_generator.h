@@ -23,6 +23,10 @@ class MinimizerGenerator {
 
   ~MinimizerGenerator() = default;
 
+  // Both values describe the order compiled into GenerateMinimizers.
+  static const char *SchemeName();
+  static int IndexTag();
+
   // Append in sequence order, retaining ties and existing entries. The hit
   // stores the batch slot, inclusive k-mer end and canonical strand. Both
   // reference and read generation must use the same order and key function.

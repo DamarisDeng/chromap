@@ -32,7 +32,7 @@ def run(directory, name, args, stdin=None, fail=False):
     return proc.stdout, proc.stderr, proc.returncode
 
 
-def build_helpers(root, work):
+def build_helpers(root, work, objdir='objs'):
     src = root / 'src'
     flags = [os.environ.get('CXX', 'g++'), '-std=c++11', '-Wall', '-O2',
              '-msse4.1', '-fopenmp', '-I' + str(src)]
@@ -44,7 +44,7 @@ def build_helpers(root, work):
              'alignment'])]:
         sources = [TESTS / group / (name + '.cc')]
         for obj in objects:
-            matches = list((root / 'objs').rglob(obj + '.o'))
+            matches = list((root / objdir).rglob(obj + '.o'))
             require(len(matches) == 1, ('clean build required', root, obj))
             sources.extend(matches)
         run(work, name + '.build', flags + sources + ['-lz', '-o', work / name])

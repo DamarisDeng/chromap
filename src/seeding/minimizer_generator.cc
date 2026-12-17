@@ -7,22 +7,25 @@
 namespace chromap {
 namespace {
 
+// Both orders can use the rank to recover the lookup key at emission.
+struct RankedHit {
+  uint64_t rank;
+  uint64_t hit;
+
+  static RankedHit Invalid() { return {UINT64_MAX, UINT64_MAX}; }
+};
+
 // Orientation, window rank and index identity are separate decisions.
 // Keep the already computed first hash so the original loop needs no rehash.
 struct OriginalOrder {
+  static constexpr const char *kName = "original";
+  static constexpr int kIndexTag = 0;  // Existing untagged indexes.
+  using Entry = RankedHit;
+
   struct Choice {
     uint64_t strand;
     uint64_t hash;
   };
-
-  // The original rank is also the lookup key. Other orders can keep a
-  // separate key in their own entry without widening this ring.
-  struct Entry {
-    uint64_t rank;
-    uint64_t hit;
-  };
-
-  static Entry Invalid() { return {UINT64_MAX, UINT64_MAX}; }
 
   static Choice Orient(const uint64_t seeds_in_two_strands[2], uint64_t mask) {
     const uint64_t hash_keys_for_two_seeds[2] = {
@@ -45,6 +48,37 @@ struct OriginalOrder {
   }
 };
 
+struct LexicoOrder {
+  static constexpr const char *kName = "lexico";
+  static constexpr int kIndexTag = 0x4c580100;  // LX, version 1, low byte for k.
+  using Entry = RankedHit;
+
+  struct Choice {
+    uint64_t strand;
+  };
+
+  // Two-bit words sort in A < C < G < T order on both strands.
+  static Choice Orient(const uint64_t seeds[2], uint64_t /*mask*/) {
+    return {seeds[0] < seeds[1] ? 0u : 1u};
+  }
+
+  static Entry MakeEntry(Choice choice, const uint64_t seeds[2],
+                         uint64_t hit, uint64_t /*mask*/) {
+    return {seeds[choice.strand], hit};
+  }
+
+  static void Emit(const Entry &entry, uint64_t mask,
+                   std::vector<Minimizer> &minimizers) {
+    minimizers.emplace_back(Hash64(Hash64(entry.rank, mask), mask), entry.hit);
+  }
+};
+
+#ifdef CHROMAP_MINIMIZER_LEXICO
+using ConfiguredOrder = LexicoOrder;
+#else
+using ConfiguredOrder = OriginalOrder;
+#endif
+
 template <typename Order>
 void GenerateWithOrder(const SequenceBatch &sequence_batch,
                        uint32_t sequence_index, int kmer_size_, int window_size_,
@@ -59,9 +93,9 @@ void GenerateWithOrder(const SequenceBatch &sequence_batch,
   uint64_t seeds_in_two_strands[2] = {0, 0};
   using Entry = typename Order::Entry;
   Entry buffer[256];
-  Entry min_seed = Order::Invalid();
+  Entry min_seed = Entry::Invalid();
 
-  std::fill_n(buffer, window_size_, Order::Invalid());
+  std::fill_n(buffer, window_size_, Entry::Invalid());
 
   int unambiguous_length = 0;
   int position_in_buffer = 0;
@@ -69,7 +103,7 @@ void GenerateWithOrder(const SequenceBatch &sequence_batch,
 
   for (uint32_t position = 0; position < sequence_length; ++position) {
     const uint8_t current_base = CharToUint8(sequence[position]);
-    Entry current_seed = Order::Invalid();
+    Entry current_seed = Entry::Invalid();
 
     if (current_base < 4) {
       // Not an ambiguous base.
@@ -178,11 +212,15 @@ void GenerateWithOrder(const SequenceBatch &sequence_batch,
 
 }  // namespace
 
+const char *MinimizerGenerator::SchemeName() { return ConfiguredOrder::kName; }
+
+int MinimizerGenerator::IndexTag() { return ConfiguredOrder::kIndexTag; }
+
 void MinimizerGenerator::GenerateMinimizers(
     const SequenceBatch &sequence_batch, uint32_t sequence_index,
     std::vector<Minimizer> &minimizers) const {
-  GenerateWithOrder<OriginalOrder>(sequence_batch, sequence_index, kmer_size_,
-                                   window_size_, minimizers);
+  GenerateWithOrder<ConfiguredOrder>(sequence_batch, sequence_index, kmer_size_,
+                                     window_size_, minimizers);
 }
 
 }  // namespace chromap

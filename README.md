@@ -21,6 +21,7 @@ cd chromap && make
 - [User Guide](#uguide)
   - [Installation](#install)
   - [General usage](#general)
+  - [Building minimizer experiments](#minimizers)
   - [Use cases](#cases)
     - [Map ChIP-seq short reads](#map-chip)
     - [Map ATAC-seq/scATAC-seq short reads](#map-atac)
@@ -76,6 +77,49 @@ Chromap works with gzip'd FASTA and FASTQ formats as input. You don't need to co
 This makes Chromap different from BWA which always uses the same index regardless of query data types. Chromap can build the human genome index file in a few minutes.
 
 Detailed explanations for the options can be found at the [manpage][manpage].
+
+### <a name="minimizers"></a>Building minimizer experiments
+
+Run these commands from the Chromap source directory. Each Make config
+selects a minimizer for both indexing and mapping. Plain `make` still
+builds the original `./chromap`. The configured builds have separate
+object directories and can coexist without cleaning between builds.
+
+```sh
+make CONFIG=config/original.mk
+make CONFIG=config/lexico.mk
+
+for scheme in original lexico; do
+  exe="./chromap-$scheme"
+  "$exe" -i -r test/ref.fa -o "$scheme.index"
+  "$exe" -x "$scheme.index" -r test/ref.fa -1 test/read1.fq -2 test/read2.fq \
+    --PAF -q 0 -o "$scheme.paf"
+done
+```
+
+| Config | Executable | Strand and window order |
+|---|---|---|
+| [original.mk](config/original.mk) | `chromap-original` | Choose the strand with the smaller first hash and rank by the second hash |
+| [lexico.mk](config/lexico.mk) | `chromap-lexico` | Choose the alphabetically smaller strand and rank by that sequence, with A < C < G < T |
+
+Both builds share the window, tie and ambiguous-base rules. Lexico applies
+the same two hashes to each selected k-mer at emission. A comparison of
+these builds varies both strand choice and ranking.
+
+**Build a separate index for each scheme.** The new executables reject
+each other's indexes. Original indexes retain the legacy format. The
+lexico build marks the high bytes of the existing k field without adding
+space. Older executables cannot read that tag safely. Rebuild any index
+from the earlier standalone lexico variant, whose untagged files look
+like original indexes.
+
+To add another order, define its strand choice, rank and emission in
+[`minimizer_generator.cc`](src/seeding/minimizer_generator.cc), assign a
+unique nonzero index tag with the low byte clear, and select it through
+`ConfiguredOrder`. Register the corresponding `MINIMIZER` value in the
+Makefile and add a config under `config/`. Keep the config with each run
+and use the same reference, reads, k, window and mapping options for
+comparisons. Use `make CONFIG=config/lexico.mk clean` to clean just that build.
 
 ### <a name="cases"></a>Use cases
 
